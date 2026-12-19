@@ -149,7 +149,7 @@ with st.sidebar:
             default=list(tools.TOOLS),
             format_func=tools.tool_label,
         )
-        temperature = st.slider("Temperature", 0.0, 1.0, 0.2, 0.1, help="Lower = more factual")
+        temperature = st.slider("Temperature", 0.0, 1.0, 0.2, 0.1, help="Lower = more factual. Ignored by Gemini 3+ models, which use their own defaults.")
 
     c1, c2 = st.columns(2)
     if c1.button("🗑️ Clear chat", width="stretch"):

@@ -221,6 +221,11 @@ class MedicalAgent:
 
     # ------------------------------------------------------------------ #
     @staticmethod
+    def uses_default_sampling(model: str) -> bool:
+        """Gemini 3+ models reject custom sampling parameters such as temperature."""
+        return bool(re.match(r"gemini-([3-9]|\d{2})", model or ""))
+
+    @staticmethod
     def _number_sources(output: Any, sources: List[Dict[str, str]]) -> None:
         """Give each new source a citation number ([1], [2] ...) the model can cite."""
         if not isinstance(output, dict):
@@ -249,12 +254,9 @@ class MedicalAgent:
         }
 
     def _complete(self, messages: List[Dict[str, Any]], specs: Optional[List[Dict[str, Any]]]):
-        kwargs: Dict[str, Any] = dict(
-            model=self.model,
-            messages=messages,
-            temperature=self.temperature,
-            max_tokens=MAX_OUTPUT_TOKENS,
-        )
+        kwargs: Dict[str, Any] = dict(model=self.model, messages=messages, max_tokens=MAX_OUTPUT_TOKENS)
+        if not self.uses_default_sampling(self.model):
+            kwargs["temperature"] = self.temperature
         if specs:
             kwargs["tools"] = specs
         try:

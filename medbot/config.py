@@ -7,7 +7,7 @@ from pathlib import Path
 PROVIDERS = {
     "Google Gemini (free key)": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "models": ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+        "models": ["gemini-3.5-flash-lite", "gemini-3.8-flash"],
         "embedding_model": "gemini-embedding-001",
         "key_env": "GEMINI_API_KEY",
         "key_placeholder": "AIza...",
@@ -39,7 +39,7 @@ LANGUAGES = {
 }
 
 MAX_HISTORY_MESSAGES = 10  # text messages sent back to the model for context
-MAX_OUTPUT_TOKENS = 2048  # Gemini 2.5 'thinking' tokens count toward this
+MAX_OUTPUT_TOKENS = 4096  # Gemini 'thinking' tokens count toward this
 REQUEST_TIMEOUT_S = 30.0
 MAX_IMAGE_SIDE_PX = 1024
 

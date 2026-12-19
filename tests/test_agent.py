@@ -187,3 +187,10 @@ def test_helpers():
     assert extract_suggestions("Answer\n**SUGGESTIONS:** a | b")[1] == ["a", "b"]
     assert extract_suggestions("no suggestions")[1] == []
     assert clean_for_history(safety.MEDICAL_EMERGENCY_BANNER + "\n\ntext") == "text"
+
+
+def test_gemini3_models_omit_temperature():
+    client = FakeClient([reply("ok"), reply("ok")])
+    MedicalAgent("k", "gemini-3.5-flash-lite", [], 0, client=client).run([], "hi")
+    MedicalAgent("k", "gpt-4o-mini", [], 0, client=client).run([], "hi")
+    assert "temperature" not in client.calls[0] and client.calls[1]["temperature"] == 0.2
