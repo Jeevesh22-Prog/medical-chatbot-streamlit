@@ -1,574 +1,417 @@
-import streamlit as st
-import time
-import json  # FIXED: Added missing import
-from datetime import datetime
-from typing import List, Dict, Optional, Tuple
-from openai import OpenAI, APIError, RateLimitError, AuthenticationError, APITimeoutError
-from PIL import Image
+"""Streamlit UI for the Medical Education Assistant (multi-agent + hybrid RAG)."""
+
 import base64
+import hashlib
+import os
+import time
+from datetime import datetime
 from io import BytesIO
 
-# Page configuration
-st.set_page_config(
-    page_title="🏥 OpenAI Medical AI Agent",
-    page_icon="⚕️",
-    layout="wide"
+import pandas as pd
+import streamlit as st
+from openai import OpenAI
+from PIL import Image
+
+from medbot import router, safety, tools
+from medbot.agent import AgentError, MedicalAgent
+from medbot.config import (
+    AGENT_MODES,
+    DEFAULT_PROVIDER,
+    LANGUAGES,
+    MAX_IMAGE_SIDE_PX,
+    MAX_UPLOAD_MB,
+    PROVIDERS,
+)
+from medbot.rag.embeddings import get_embedder
+from medbot.rag.knowledge_base import KnowledgeBase
+from medbot.rag.loaders import LoaderError
+
+st.set_page_config(page_title="MedRAG Assistant", page_icon="⚕️", layout="wide")
+
+STARTERS = [
+    "What are the drug interactions of ibuprofen?",
+    "Which painkiller should be avoided in dengue, and why?",
+    "BMI for 70 kg and 175 cm?",
+    "What HbA1c level is used to diagnose diabetes?",
+    "TB ke lakshan kya hain aur ilaj kitne mahine chalta hai?",
+    "Is metformin safe with alcohol, and what is my BMI at 85 kg and 170 cm?",
+]
+
+for key, default in {"messages": [], "pending": None, "log": []}.items():
+    st.session_state.setdefault(key, default)
+
+
+def default_api_key(env_name: str) -> str:
+    """Prefer Streamlit secrets / env var so the key never has to be typed."""
+    try:
+        if env_name in st.secrets:
+            return st.secrets[env_name]
+    except Exception:  # no secrets file present
+        pass
+    return os.getenv(env_name, "")
+
+
+def encode_image(file) -> tuple:
+    """Return (PIL image, base64 JPEG) resized to a sane size."""
+    image = Image.open(file)
+    image.thumbnail((MAX_IMAGE_SIDE_PX, MAX_IMAGE_SIDE_PX))
+    buffer = BytesIO()
+    image.convert("RGB").save(buffer, format="JPEG", quality=85)
+    return image, base64.b64encode(buffer.getvalue()).decode()
+
+
+@st.cache_resource(show_spinner="Loading knowledge base and embedding model (first run downloads ~70 MB)...")
+def load_kb(embedding_kind: str, provider: str, key_hash: str, _api_key: str) -> KnowledgeBase:
+    client = None
+    if embedding_kind == "api":
+        cfg = PROVIDERS[provider]
+        client = OpenAI(api_key=_api_key, base_url=cfg["base_url"], timeout=30, max_retries=2)
+    embedder = get_embedder(embedding_kind, client=client, api_model=PROVIDERS[provider]["embedding_model"])
+    kb = KnowledgeBase(embedder)
+    kb.ensure_seeded()
+    return kb
+
+
+def render_sources(sources, steps, route_label=None, grounding=None, stats=None):
+    if stats:
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("⏱️ Time", f"{stats['latency_s']:.1f}s")
+        c2.metric("API calls", stats["api_calls"])
+        c3.metric("Tools used", stats["tools"])
+        c4.metric(
+            "Grounding",
+            stats["grounding"],
+            help="Share of answer sentences supported by retrieved evidence (hallucination check).",
+        )
+    if route_label:
+        st.caption(f"Routed to: **{route_label}**")
+    if not (steps or sources):
+        return
+    if sources:
+        with st.expander(f"📎 Sources ({len(sources)})", expanded=False):
+            for src in sources:
+                title = f"[{src['title']}]({src['url']})" if src.get("url") else src["title"]
+                st.markdown(f"**[{src.get('n', '•')}]** {title}")
+                if src.get("excerpt"):
+                    st.caption(src["excerpt"] + "…")
+    with st.expander("🔧 Agent trace (tool calls)", expanded=False):
+        for step in steps:
+            st.markdown(f"**{tools.tool_label(step['tool'])}** `{step['arguments']}` · {step.get('ms', 0)} ms")
+            st.json(step["output"], expanded=False)
+        if grounding and grounding.get("unsupported"):
+            st.markdown("**Sentences with weak evidence support (check these):**")
+            for s in grounding["unsupported"]:
+                st.markdown(f"- _{s}_")
+
+
+def chat_markdown() -> str:
+    lines = [f"# MedRAG Assistant chat export\n_{datetime.now():%d %b %Y, %H:%M}_\n"]
+    for m in st.session_state.messages:
+        lines.append(f"## {'You' if m['role'] == 'user' else 'Assistant'}\n\n{m['content']}\n")
+        for src in (m.get("meta") or {}).get("sources", []):
+            lines.append(f"- [{src.get('n', '')}] {src['title']} {src.get('url', '')}")
+    lines.append(f"\n---\n{safety.DISCLAIMER}")
+    return "\n".join(lines)
+
+
+# ----------------------------- Sidebar ----------------------------------- #
+with st.sidebar:
+    st.header("⚙️ Settings")
+    provider_names = list(PROVIDERS)
+    provider = st.selectbox("Provider", provider_names, index=provider_names.index(DEFAULT_PROVIDER))
+    cfg = PROVIDERS[provider]
+    api_key = st.text_input(
+        "API key",
+        type="password",
+        value=default_api_key(cfg["key_env"]),
+        placeholder=cfg["key_placeholder"],
+        help=cfg["key_help"] + f". Or set {cfg['key_env']} in env / .streamlit/secrets.toml.",
+        key=f"api_key_{provider}",
+    )
+    api_key = api_key.strip().strip("\"'").strip()  # tolerate pasted quotes/whitespace
+    st.caption(cfg["key_help"])
+    model = st.selectbox("Model", cfg["models"])
+    custom_model = st.text_input("Custom model name (optional)", help="Use this if a model above is retired.")
+    model = custom_model.strip() or model
+    language = st.selectbox("Answer language", list(LANGUAGES))
+    mode = st.radio("Agent mode", list(AGENT_MODES), index=1)
+    use_router = st.toggle("Multi-agent routing", value=True, help="Send each question to specialist agent(s).")
+
+    with st.expander("Advanced"):
+        embedding_choice = st.selectbox(
+            "Embeddings for RAG",
+            ["Local bge-small (free)", "Provider API", "Offline hashing"],
+            help="Local runs on your CPU with no key. Provider API uses Gemini/OpenAI embeddings.",
+        )
+        enabled = st.multiselect(
+            "Tools",
+            list(tools.TOOLS),
+            default=list(tools.TOOLS),
+            format_func=tools.tool_label,
+        )
+        temperature = st.slider("Temperature", 0.0, 1.0, 0.2, 0.1, help="Lower = more factual")
+
+    c1, c2 = st.columns(2)
+    if c1.button("🗑️ Clear chat", width="stretch"):
+        st.session_state.messages, st.session_state.log = [], []
+        st.rerun()
+    c2.download_button(
+        "⬇️ Export",
+        chat_markdown(),
+        file_name="medrag-chat.md",
+        mime="text/markdown",
+        width="stretch",
+        disabled=not st.session_state.messages,
+    )
+    st.caption("Data: openFDA · MedlinePlus (NLM) · WHO fact sheets · your documents. Educational use only.")
+
+embedding_kind = {"Local bge-small (free)": "local", "Provider API": "api", "Offline hashing": "hashing"}[embedding_choice]
+if embedding_kind == "api" and not api_key:
+    st.sidebar.warning("Provider API embeddings need an API key; using offline embeddings.")
+    embedding_kind = "hashing"
+kb = load_kb(embedding_kind, provider, hashlib.sha256(api_key.encode()).hexdigest()[:8], api_key)
+
+# ------------------------------- Main ------------------------------------ #
+st.title("⚕️ MedRAG Assistant")
+st.caption("Multi-agent medical education assistant · hybrid RAG (Qdrant + BM25) · openFDA · MedlinePlus")
+st.warning(
+    "Educational information only — not medical advice, diagnosis or treatment. "
+    "In an emergency call **112** (India) / 911 (US) / 999 (UK)."
 )
 
-# Initialize session state
-if 'messages' not in st.session_state:
-    st.session_state.messages = []
-if 'agent_state' not in st.session_state:
-    st.session_state.agent_state = {
-        'current_task': None,
-        'task_history': [],
-        'tools_used': [],
-        'reasoning_steps': []
-    }
-if 'conversation_history' not in st.session_state:
-    st.session_state.conversation_history = []
-if 'api_key' not in st.session_state:
-    st.session_state.api_key = ""
+tab_chat, tab_kb, tab_stats, tab_about = st.tabs(["💬 Chat", "📚 Knowledge base", "📊 Analytics", "🏗️ How it works"])
 
-# Agent Tools Definition (SIMULATED)
-AGENT_TOOLS = {
-    "web_search": {
-        "description": "Search web for current medical information (simulated)",
-        "parameters": ["query"],
-        "use_case": "When needing up-to-date medical information"
-    },
-    "medical_knowledge_base": {
-        "description": "Query medical knowledge base (simulated)",
-        "parameters": ["condition", "query_type"],
-        "use_case": "For established medical facts"
-    },
-    "image_analysis": {
-        "description": "Analyze medical images (simulated - educational only)",
-        "parameters": ["image_data", "image_type"],
-        "use_case": "For educational image discussion (NOT clinical diagnosis)"
-    },
-    "symptom_checker": {
-        "description": "Analyze symptom patterns (simulated)",
-        "parameters": ["symptoms", "patient_context"],
-        "use_case": "For differential diagnosis education"
-    },
-    "drug_interaction_checker": {
-        "description": "Check drug interactions (simulated)",
-        "parameters": ["medications"],
-        "use_case": "For medication safety education"
-    },
-    "clinical_calculator": {
-        "description": "Calculate medical scores (simulated)",
-        "parameters": ["calculator_type", "parameters"],
-        "use_case": "For clinical risk scoring education"
-    }
-}
+# ------------------------------- Chat ------------------------------------ #
+with tab_chat:
+    if not st.session_state.messages:
+        st.markdown("**Try one of these:**")
+        cols = st.columns(3)
+        for i, q in enumerate(STARTERS):
+            if cols[i % 3].button(q, key=f"starter_{i}", width="stretch"):
+                st.session_state.pending = q
+                st.rerun()
 
-# Sidebar Configuration
-with st.sidebar:
-    st.image("https://upload.wikimedia.org/wikipedia/commons/0/04/ChatGPT_logo.svg", width=120)
-    st.header("⚙️ OpenAI Configuration")
-    
-    # API key input
-    api_key = st.text_input(
-        "OpenAI API Key",
-        type="password",
-        value=st.session_state.api_key,
-        placeholder="sk-...",
-        help="Get your key at https://platform.openai.com/api-keys"
+    for idx, message in enumerate(st.session_state.messages):
+        with st.chat_message(message["role"]):
+            if "image" in message:
+                st.image(message["image"], width=300)
+            st.markdown(message["content"])
+            meta = message.get("meta")
+            if meta:
+                render_sources(meta["sources"], meta["steps"], meta.get("route_label"), meta.get("grounding"), meta.get("stats"))
+                if idx == len(st.session_state.messages) - 1 and meta.get("suggestions"):
+                    st.markdown("**Ask next:**")
+                    for j, s in enumerate(meta["suggestions"]):
+                        if st.button(f"↪ {s}", key=f"sugg_{idx}_{j}"):
+                            st.session_state.pending = s
+                            st.rerun()
+
+prompt = st.chat_input(
+    "Ask a medical education question (you can attach an image)...",
+    accept_file=True,
+    file_type=["png", "jpg", "jpeg"],
+)
+text, files = None, []
+if st.session_state.pending:
+    text, st.session_state.pending = st.session_state.pending, None
+elif prompt:
+    text = (prompt.text or "").strip() or "Please describe this image for educational purposes."
+    files = prompt.files or []
+
+def handle_question(text, files):
+    with tab_chat:
+        decision = router.route(text)
+        needs_llm = not (decision.emergency and decision.emergency.blocks_llm)
+        if needs_llm and not api_key:
+            st.error(f"Enter your {provider} API key in the sidebar (or set {cfg['key_env']}).")
+            return
+
+        user_message = {"role": "user", "content": text}
+        image_b64 = None
+        if files:
+            try:
+                image, image_b64 = encode_image(files[0])
+                user_message["image"] = image
+            except Exception:
+                st.error("Could not read that image. Please upload a valid PNG or JPG.")
+                return
+
+        with st.chat_message("user"):
+            if "image" in user_message:
+                st.image(user_message["image"], width=300)
+            st.markdown(text)
+
+        # Text-only history for model context (images are not re-sent every turn)
+        history = [{"role": m["role"], "content": m["content"]} for m in st.session_state.messages]
+        st.session_state.messages.append(user_message)
+
+        with st.chat_message("assistant"):
+            try:
+                agent = MedicalAgent(
+                    api_key=api_key or "not-needed",
+                    model=model,
+                    enabled_tools=enabled,
+                    max_tool_rounds=AGENT_MODES[mode],
+                    temperature=temperature,
+                    base_url=cfg["base_url"],
+                    provider=provider.split(" (")[0],
+                    kb=kb,
+                    language=language,
+                    use_router=use_router,
+                )
+                with st.status(f"Routing to {decision.label}...", expanded=False) as status:
+                    result = agent.run(history, text, image_b64)
+                    status.update(label=f"Answered by {decision.label}", state="complete")
+
+                g = result.grounding
+                grounding_meta = {"score": g.score, "unsupported": g.unsupported} if g and g.checked else None
+                meta = {
+                    "steps": result.steps,
+                    "sources": result.sources,
+                    "route_label": result.route.label if result.route else None,
+                    "grounding": grounding_meta,
+                    "suggestions": result.suggestions,
+                    "stats": {
+                        "latency_s": result.latency_ms / 1000,
+                        "api_calls": result.api_calls,
+                        "tools": len(result.tools_used),
+                        "grounding": f"{g.score:.0%}" if g and g.checked else "n/a",
+                    },
+                }
+                st.session_state.messages.append({"role": "assistant", "content": result.answer, "meta": meta})
+                st.session_state.log.append(
+                    {
+                        "time": datetime.now().strftime("%H:%M:%S"),
+                        "question": text[:60],
+                        "route": result.route.route if result.route else "-",
+                        "agents": ", ".join(result.route.specialists) if result.route else "-",
+                        "tools": ", ".join(result.tools_used) or "-",
+                        "latency_s": round(result.latency_ms / 1000, 2),
+                        "api_calls": result.api_calls,
+                        "grounding": g.score if g and g.checked else None,
+                        "sources": len(result.sources),
+                    }
+                )
+                st.rerun()  # redraw so sources and follow-up buttons appear
+            except AgentError as exc:
+                # Show the error, but do not save it into the chat history
+                st.session_state.messages.pop()  # drop the user message that got no answer
+                st.error(f"❌ {exc}")
+
+
+if text:
+    handle_question(text, files)
+
+# --------------------------- Knowledge base ------------------------------ #
+with tab_kb:
+    stats = kb.stats()
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Documents", stats["documents"])
+    c2.metric("Chunks indexed", stats["chunks"])
+    c3.metric("Embedding model", stats["embedder"])
+    st.caption(f"Vector store: {stats['vector_store']} · collection `{stats['collection']}` · hybrid search = dense + BM25 with Reciprocal Rank Fusion")
+
+    uploads = st.file_uploader(
+        f"Add your own documents (PDF, TXT, MD · up to {MAX_UPLOAD_MB} MB) — e.g. a WHO/ICMR guideline or your class notes",
+        type=["pdf", "txt", "md"],
+        accept_multiple_files=True,
     )
-    
-    if api_key:
-        st.session_state.api_key = api_key
-        if not api_key.startswith("sk-"):
-            st.warning("⚠️ Valid OpenAI keys start with 'sk-...'")
-        else:
-            st.success("✅ Key accepted")
-    
-    st.divider()
-    
-    # Model selection
-    model = st.selectbox(
-        "Model Selection",
-        [
-            "gpt-4o-mini",
-            "gpt-4o",
-            "gpt-3.5-turbo"
-        ],
-        index=0,
-        help="gpt-4o-mini: Best value • gpt-4o: Best quality • gpt-3.5-turbo: Budget"
-    )
-    
-    pricing = {
-        "gpt-4o-mini": "$0.15 / 1M input tokens",
-        "gpt-4o": "$5.00 / 1M input tokens",
-        "gpt-3.5-turbo": "$0.50 / 1M input tokens"
-    }
-    st.caption(f"💰 Pricing: {pricing[model]}")
-    
-    st.divider()
-    
-    st.header("🎯 Agent Settings")
-    
-    agent_mode = st.radio(
-        "Agent Mode",
-        ["Simple (1 API call)", "Standard (2-3 calls)", "Advanced (4-5 calls)"],
-        index=0,
-        help="Simple mode recommended to avoid rate limits"
-    )
-    
-    mode_map = {
-        "Simple (1 API call)": 1,
-        "Standard (2-3 calls)": 3,
-        "Advanced (4-5 calls)": 5
-    }
-    max_iterations = mode_map[agent_mode]
-    
-    enable_tools = st.multiselect(
-        "Enabled Tools (SIMULATED)",
-        list(AGENT_TOOLS.keys()),
-        default=["medical_knowledge_base", "symptom_checker"],
-        help="⚠️ ALL TOOLS ARE SIMULATED FOR EDUCATION"
-    )
-    
-    delay_between_calls = st.slider(
-        "Delay Between Calls (seconds)",
-        min_value=0.5,
-        max_value=3.0,
-        value=1.0,
-        step=0.5,
-        help="Prevents rate limits"
-    )
-    
-    temperature = st.slider(
-        "Temperature",
-        min_value=0.0,
-        max_value=1.0,
-        value=0.2,
-        step=0.1,
-        help="Lower = more factual"
-    )
-    
-    st.divider()
-    
-    # Connection test
-    if api_key and api_key.startswith("sk-"):
-        if st.button("✅ Check OpenAI Connection", use_container_width=True):
-            with st.spinner("Testing connection..."):
-                try:
-                    client = OpenAI(api_key=api_key)
-                    completion = client.chat.completions.create(
-                        model="gpt-4o-mini",
-                        messages=[{"role": "user", "content": "Hello"}],
-                        max_tokens=5
-                    )
-                    if completion.choices[0].message.content:
-                        st.success("✅ Connection successful!")
-                except AuthenticationError:
-                    st.error("❌ Invalid API key")
-                except RateLimitError:
-                    st.error("❌ Rate limit exceeded")
-                except Exception as e:
-                    st.error(f"❌ Error: {str(e)[:150]}")
-    
-    st.divider()
-    
-    st.header("📊 Agent Status")
-    if st.session_state.agent_state['current_task']:
-        st.info(f"🔄 Current: {st.session_state.agent_state['current_task']}")
+    if uploads and st.button("📥 Index uploaded files", type="primary"):
+        for up in uploads:
+            data = up.getvalue()
+            if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+                st.error(f"{up.name}: larger than {MAX_UPLOAD_MB} MB.")
+                continue
+            try:
+                with st.spinner(f"Chunking and embedding {up.name}..."):
+                    info = kb.add_document(data, up.name)
+                if info["duplicate"]:
+                    st.info(f"{up.name} is already indexed.")
+                else:
+                    st.success(f"Indexed {up.name}: {info['chunks']} chunks from {info['pages']} page(s).")
+            except LoaderError as exc:
+                st.error(str(exc))
+
+    st.subheader("Indexed documents")
+    for doc in kb.documents():
+        c1, c2, c3, c4 = st.columns([5, 1, 1, 1])
+        title = f"[{doc['source']}]({doc['url']})" if doc["url"] else doc["source"]
+        c1.markdown(f"{'📄' if not doc['seed'] else '📘'} {title}")
+        c2.caption(f"{doc['chunks']} chunks")
+        c3.caption(f"{doc['pages']} page(s)")
+        if c4.button("Delete", key=f"del_{doc['doc_id']}"):
+            kb.delete_document(doc["doc_id"])
+            st.rerun()
+
+    st.subheader("🔍 Retrieval playground")
+    st.caption("See exactly what the RAG step retrieves, and compare dense vs keyword vs hybrid ranking. No API key needed.")
+    q = st.text_input("Search query", "which painkiller to avoid in dengue")
+    search_mode = st.radio("Mode", ["hybrid", "dense", "keyword"], horizontal=True)
+    if q:
+        hits = kb.search(q, k=5, mode=search_mode)
+        if not hits:
+            st.info("No matches.")
+        for rank, h in enumerate(hits, 1):
+            where = h["source"] + (f" › {h['section']}" if h["section"] else "") + (f" · p.{h['page']}" if h["page"] > 1 else "")
+            ranks = f"dense #{h['dense_rank'] or '-'} · keyword #{h['keyword_rank'] or '-'} · RRF {h['score']}"
+            if h["similarity"] is not None:
+                ranks += f" · cosine {h['similarity']}"
+            with st.container(border=True):
+                st.markdown(f"**{rank}. {where}**  \n<small>{ranks}</small>", unsafe_allow_html=True)
+                st.write(h["text"])
+
+# ------------------------------ Analytics -------------------------------- #
+with tab_stats:
+    log = st.session_state.log
+    if not log:
+        st.info("Ask a few questions in the Chat tab to see analytics for this session.")
     else:
-        st.success("✅ Agent Ready")
-    
-    st.metric("Tools Used", len(st.session_state.agent_state['tools_used']))
-    st.metric("Reasoning Steps", len(st.session_state.agent_state['reasoning_steps']))
-    
-    st.divider()
-    
-    if st.button("🗑️ Clear All", use_container_width=True):
-        st.session_state.messages = []
-        st.session_state.conversation_history = []
-        st.session_state.agent_state = {
-            'current_task': None,
-            'task_history': [],
-            'tools_used': [],
-            'reasoning_steps': []
+        df = pd.DataFrame(log)
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Questions", len(df))
+        c2.metric("Avg latency", f"{df['latency_s'].mean():.1f}s")
+        c3.metric("Avg API calls", f"{df['api_calls'].mean():.1f}")
+        grounded = df["grounding"].dropna()
+        c4.metric("Avg grounding", f"{grounded.mean():.0%}" if len(grounded) else "n/a")
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**Questions per agent**")
+            st.bar_chart(df["route"].value_counts())
+        with right:
+            st.markdown("**Tool usage**")
+            tool_counts = df["tools"].str.split(", ").explode()
+            st.bar_chart(tool_counts[tool_counts != "-"].value_counts())
+        st.markdown("**Request log**")
+        st.dataframe(df, width="stretch", hide_index=True)
+
+# ---------------------------- How it works ------------------------------- #
+with tab_about:
+    st.markdown("### Architecture")
+    st.graphviz_chart(
+        """
+        digraph {
+          rankdir=LR; node [shape=box, style="rounded,filled", fillcolor="#eef4ff", fontname="Helvetica"];
+          q [label="User question\\n(text / image)"]; s [label="Safety check\\n(self-harm, emergency)", fillcolor="#ffecec"];
+          r [label="Router\\n(multi-agent)"]; a [label="Specialist agent(s)\\nLLM tool-calling loop"];
+          fda [label="openFDA\\ndrug labels"]; ml [label="MedlinePlus"]; calc [label="Clinical\\ncalculators"];
+          rag [label="RAG: Qdrant dense\\n+ BM25 → RRF"]; v [label="Verifier\\n(grounding score)"];
+          out [label="Answer + [n] citations\\n+ follow-ups", fillcolor="#eaffea"];
+          q -> s -> r -> a; a -> fda; a -> ml; a -> calc; a -> rag; a -> v -> out;
+          s -> out [label="helplines", style=dashed];
         }
-        st.rerun()
-
-# Helper Functions
-def encode_image_to_base64(image: Image.Image) -> str:
-    """Convert PIL image to base64"""
-    buffered = BytesIO()
-    if image.mode != "RGB":
-        image = image.convert("RGB")
-    image.save(buffered, format="JPEG", quality=85)
-    return base64.b64encode(buffered.getvalue()).decode()
-
-def call_openai_with_retry(messages: List[Dict], system_prompt: str, api_key: str, 
-                           model: str, temp: float = 0.2, delay: float = 1.0, 
-                           max_retries: int = 3) -> str:
-    """Call OpenAI API with retry logic"""
-    client = OpenAI(api_key=api_key)
-    formatted_messages = [{"role": "system", "content": system_prompt}] + messages
-    
-    for attempt in range(max_retries):
-        try:
-            # Only add delay on retries, not first attempt
-            if attempt > 0:
-                wait_time = delay * (2 ** attempt)
-                st.warning(f"⏳ Retry {attempt}/{max_retries} in {wait_time:.1f}s...")
-                time.sleep(wait_time)
-            
-            response = client.chat.completions.create(
-                model=model,
-                messages=formatted_messages,
-                temperature=temp,
-                max_tokens=1500,
-                timeout=30.0
-            )
-            return response.choices[0].message.content
-            
-        except RateLimitError:
-            if attempt == max_retries - 1:
-                return "❌ Rate limit exceeded. Wait 60s and try again."
-            continue
-            
-        except AuthenticationError:
-            return "❌ Invalid API key. Get new key at platform.openai.com"
-            
-        except APITimeoutError:
-            return "❌ Request timed out. Try again in 10s."
-            
-        except APIError as e:
-            return f"❌ API error: {str(e)[:200]}"
-            
-        except Exception as e:
-            return f"❌ Error: {str(e)[:250]}"
-    
-    return "❌ Max retries exceeded."
-
-# Simulated Tool Implementations
-def execute_tool(tool_name: str, parameters: Dict) -> str:
-    """Execute simulated tool"""
-    disclaimer = "\n\n⚠️ **SIMULATION**: Educational purposes only. Not real medical data."
-    
-    if tool_name == "web_search":
-        query = parameters.get("query", "medical condition")
-        return f"🔍 Simulated search for '{query}':\n• Recent guidelines suggest...\n• Studies indicate...{disclaimer}"
-    
-    elif tool_name == "medical_knowledge_base":
-        condition = parameters.get("condition", "general")
-        return f"📚 Knowledge base - {condition}:\n• Definition: ...\n• Symptoms: ...\n• Treatment: ...{disclaimer}"
-    
-    elif tool_name == "image_analysis":
-        return f"🔬 Image analysis:\n⚠️ AI CANNOT diagnose from images.\nEducational observations only.{disclaimer}"
-    
-    elif tool_name == "symptom_checker":
-        symptoms = parameters.get("symptoms", [])
-        return f"🩺 Symptom analysis:\n⚠️ NOT A DIAGNOSIS\nEducational considerations only.{disclaimer}"
-    
-    elif tool_name == "drug_interaction_checker":
-        return f"💊 Drug interaction check:\n⚠️ SIMULATION ONLY\nConsult pharmacist for real checks.{disclaimer}"
-    
-    elif tool_name == "clinical_calculator":
-        return f"🧮 Clinical calculator:\n⚠️ EDUCATIONAL ONLY\nUse validated tools in practice.{disclaimer}"
-    
-    return f"✅ Tool executed (simulated){disclaimer}"
-
-# Agent Class
-class MedicalAgent:
-    """Medical agent with safety guardrails"""
-    
-    def __init__(self, api_key: str, model: str, enabled_tools: List[str], 
-                 max_iter: int, temp: float, delay: float = 1.0):
-        self.api_key = api_key
-        self.model = model
-        self.enabled_tools = enabled_tools
-        self.max_iterations = max_iter
-        self.temperature = temp
-        self.delay = delay
-        self.reasoning_trace = []
-        self.tools_used = []
-        
-    def plan_and_execute(self, user_query: str, context: List[Dict], 
-                        image_data: Optional[str] = None) -> Dict:
-        """Main agent execution"""
-        if self.max_iterations <= 1:
-            return self._simple_execution(user_query, image_data)
-        return self._full_execution(user_query, context, image_data)
-    
-    def _simple_execution(self, user_query: str, image_data: Optional[str] = None) -> Dict:
-        """Single API call execution"""
-        content = [{
-            "type": "text",
-            "text": f"""You are a medical education assistant.
-
-CRITICAL SAFETY RULES:
-1. NEVER diagnose, treat, or prescribe
-2. ALWAYS include: "⚠️ Educational information ONLY. NOT medical advice. Consult a physician."
-3. State confidence level (High/Medium/Low)
-4. For emergencies: "Call emergency services immediately"
-
-Query: {user_query}"""
-        }]
-        
-        if image_data:
-            content.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{image_data}", "detail": "low"}
-            })
-            content[0]["text"] += "\n\n⚠️ Image for educational discussion only. NOT diagnosis."
-        
-        self.reasoning_trace.append({
-            "step": "Direct Analysis",
-            "content": "Single API call analysis",
-            "timestamp": datetime.now().isoformat()
-        })
-        
-        answer = call_openai_with_retry(
-            [{"role": "user", "content": content}],
-            self._get_system_prompt("synthesizer"),
-            self.api_key, self.model, self.temperature, self.delay
-        )
-        
-        return {
-            "answer": answer,
-            "reasoning_trace": self.reasoning_trace,
-            "tools_used": [],
-            "iterations": 1
-        }
-    
-    def _full_execution(self, user_query: str, context: List[Dict], 
-                       image_data: Optional[str] = None) -> Dict:
-        """Multi-step execution with tools"""
-        # Planning phase
-        plan = call_openai_with_retry(
-            [{"role": "user", "content": self._create_planning_prompt(user_query, image_data)}],
-            self._get_system_prompt("planner"),
-            self.api_key, self.model, self.temperature, self.delay
-        )
-        
-        self.reasoning_trace.append({
-            "step": "Planning",
-            "content": plan,
-            "timestamp": datetime.now().isoformat()
-        })
-        
-        # Execution phase
-        tool_results = []
-        for iteration in range(self.max_iterations):
-            action = call_openai_with_retry(
-                [{"role": "user", "content": self._create_action_prompt(user_query, plan, tool_results, iteration)}],
-                self._get_system_prompt("executor"),
-                self.api_key, self.model, self.temperature, self.delay
-            )
-            
-            self.reasoning_trace.append({
-                "step": f"Action {iteration + 1}",
-                "content": action,
-                "timestamp": datetime.now().isoformat()
-            })
-            
-            if "FINAL_ANSWER" in action:
-                break
-            
-            tool_call = self._parse_tool_call(action)
-            if tool_call:
-                tool_name, params = tool_call
-                if tool_name in self.enabled_tools:
-                    result = execute_tool(tool_name, params)
-                    tool_results.append({"tool": tool_name, "params": params, "result": result})
-                    self.tools_used.append(tool_name)
-        
-        # Synthesis phase
-        final_answer = call_openai_with_retry(
-            [{"role": "user", "content": self._create_synthesis_prompt(user_query, plan, tool_results, image_data)}],
-            self._get_system_prompt("synthesizer"),
-            self.api_key, self.model, self.temperature, self.delay
-        )
-        
-        return {
-            "answer": final_answer,
-            "reasoning_trace": self.reasoning_trace,
-            "tools_used": list(set(self.tools_used)),
-            "iterations": len(tool_results) + 1
-        }
-    
-    def _get_system_prompt(self, role: str) -> str:
-        """Get system prompt for role"""
-        base = """Medical education assistant. NEVER diagnose/treat. ALWAYS include disclaimer."""
-        
-        prompts = {
-            "planner": f"{base}\nCreate 3-4 step plan prioritizing safety.",
-            "executor": f"{base}\nDecide next action or FINAL_ANSWER.",
-            "synthesizer": f"{base}\nSynthesize with confidence level and disclaimer."
-        }
-        return prompts.get(role, base)
-    
-    def _create_planning_prompt(self, query: str, image_data: Optional[str]) -> str:
-        prompt = f"Query: {query}\n\nAvailable tools:\n"
-        for tool in self.enabled_tools:
-            prompt += f"- {tool}: {AGENT_TOOLS[tool]['description']}\n"
-        prompt += "\nCreate minimal 3-4 step plan prioritizing safety."
-        return prompt
-    
-    def _create_action_prompt(self, query: str, plan: str, results: List[Dict], iteration: int) -> str:
-        prompt = f"Query: {query}\nPlan: {plan[:200]}...\n\nCompleted: {len(results)} actions\n"
-        prompt += f"Iteration {iteration + 1}/{self.max_iterations}\n"
-        prompt += "Decide: FINAL_ANSWER or choose ONE tool to use next."
-        return prompt
-    
-    def _create_synthesis_prompt(self, query: str, plan: str, results: List[Dict], image_data: Optional[str]) -> str:
-        prompt = f"Query: {query}\n\nGathered information:\n"
-        for i, r in enumerate(results, 1):
-            prompt += f"{i}. {r['tool']}: {r['result'][:200]}...\n"
-        prompt += "\nSynthesize with: 1) Answer 2) Confidence 3) BOLD disclaimer 4) Next steps"
-        return prompt
-    
-    def _parse_tool_call(self, decision: str) -> Optional[Tuple[str, Dict]]:
-        """Parse tool call from decision"""
-        if "TOOL:" not in decision:
-            return None
-            
-        lines = decision.split('\n')
-        tool_name = None
-        params = {}
-        
-        for line in lines:
-            if "TOOL:" in line:
-                tool_name = line.split("TOOL:")[1].strip()
-            elif "PARAMS:" in line:
-                try:
-                    params_str = line.split("PARAMS:")[1].strip()
-                    params = json.loads(params_str) if params_str.startswith("{") else {"query": params_str}
-                except:
-                    params = {"query": tool_name or "query"}
-        
-        return (tool_name, params) if tool_name in self.enabled_tools else None
-
-# Main UI
-st.title("🏥 OpenAI Medical AI Agent")
-st.markdown("*Powered by GPT-4o with safety guardrails*")
-
-st.warning("""
-⚠️ **MEDICAL DISCLAIMER**: Educational information ONLY  
-❌ NOT medical advice, diagnosis, or treatment  
-✅ ALWAYS consult a licensed physician  
-🚨 Emergencies: Call 911 immediately
-""")
-
-if not st.session_state.api_key:
-    st.info("🔑 Get OpenAI API key at platform.openai.com/api-keys")
+        """
+    )
+    st.markdown(
+        """
+| Layer | What it does |
+|---|---|
+| **Safety** | Regex checks run *before* the LLM. Self-harm → helplines only (model never called). Emergencies → banner first. Disclaimer enforced in code. |
+| **Router** | Scores the question for drug, condition, calculator and document intents and picks 1–2 specialist agents, each with its own tools and instructions. |
+| **RAG** | Documents are chunked (700 chars, 120 overlap, section-aware), embedded (bge-small / Gemini / OpenAI) and stored in Qdrant. Search fuses dense vectors and BM25 keywords with Reciprocal Rank Fusion. |
+| **Verifier** | Measures how many answer sentences are supported by the retrieved evidence and flags weak ones. |
+| **API** | The same agent is exposed as a FastAPI REST service (`/chat`, `/search`, `/documents`, `/calculate`, `/route`). |
+"""
+    )
 
 st.markdown("---")
-
-# Display messages
-for message in st.session_state.messages:
-    with st.chat_message(message["role"]):
-        if "image" in message:
-            st.image(message["image"], width=300)
-        st.markdown(message["content"])
-        
-        if message["role"] == "assistant" and "reasoning" in message:
-            with st.expander("⚡ View Reasoning", expanded=False):
-                for step in message["reasoning"]:
-                    st.markdown(f"**{step['step']}**")
-                    content = step.get('content', step.get('result', ''))
-                    st.text(content[:600])
-                    st.caption(step['timestamp'])
-                    st.divider()
-
-# Input
-col1, col2 = st.columns([3, 1])
-with col1:
-    user_input = st.chat_input("Ask a medical question...")
-with col2:
-    uploaded_image = st.file_uploader("📸", type=["png", "jpg", "jpeg"], label_visibility="collapsed")
-
-# Process
-if user_input or uploaded_image:
-    if not st.session_state.api_key or not st.session_state.api_key.startswith("sk-"):
-        st.error("❌ Valid API key required")
-        st.stop()
-    
-    user_msg = {"role": "user", "content": user_input or "Medical query"}
-    image_data = None
-    
-    if uploaded_image:
-        try:
-            image = Image.open(uploaded_image)
-            image_data = encode_image_to_base64(image)
-            user_msg["image"] = image
-        except Exception as e:
-            st.error(f"❌ Image error: {str(e)}")
-            st.stop()
-    
-    st.session_state.messages.append(user_msg)
-    
-    with st.chat_message("user"):
-        if uploaded_image:
-            st.image(image, width=300)
-        st.markdown(user_input or "Medical query")
-    
-    with st.chat_message("assistant"):
-        st.session_state.agent_state['current_task'] = user_input or "Query"
-        
-        try:
-            agent = MedicalAgent(
-                api_key=st.session_state.api_key,
-                model=model,
-                enabled_tools=enable_tools,
-                max_iter=max_iterations,
-                temp=temperature,
-                delay=delay_between_calls
-            )
-            
-            start = time.time()
-            result = agent.plan_and_execute(
-                user_query=user_input or "Medical inquiry",
-                context=st.session_state.conversation_history,
-                image_data=image_data
-            )
-            elapsed = time.time() - start
-            
-            st.markdown(result["answer"])
-            
-            col1, col2, col3, col4 = st.columns(4)
-            col1.metric("⏱️ Time", f"{elapsed:.1f}s")
-            col2.metric("Tools", len(result["tools_used"]) or "None")
-            col3.metric("Steps", len(result["reasoning_trace"]))
-            col4.metric("API Calls", result["iterations"])
-            
-            if result["tools_used"]:
-                st.info(f"🔧 Tools: {', '.join(result['tools_used'])}")
-            
-            st.session_state.messages.append({
-                "role": "assistant",
-                "content": result["answer"],
-                "reasoning": result["reasoning_trace"]
-            })
-            
-            st.session_state.agent_state['tools_used'].extend(result["tools_used"])
-            st.session_state.agent_state['reasoning_steps'].extend(result["reasoning_trace"])
-            
-        except Exception as e:
-            st.error(f"❌ Error: {str(e)[:250]}")
-        finally:
-            st.session_state.agent_state['current_task'] = None
-
-# Footer
-st.markdown("---")
-st.markdown("""
-<div style='text-align: center; color: #dc2626; padding: 15px; background: #fff2f2; border-radius: 8px;'>
-    <strong>⚠️ CRITICAL NOTICE</strong><br>
-    SIMULATED tools • Educational only • NOT real medical databases<br>
-    NEVER use for diagnosis/treatment • Consult licensed providers<br>
-    Emergencies: Call 911 immediately
-</div>
-""", unsafe_allow_html=True)
-
-st.markdown(f"""
-<div style='text-align: center; color: gray; margin-top: 10px;'>
-    ⚕️ Powered by OpenAI • Model: {model} • Tools SIMULATED
-</div>
-""", unsafe_allow_html=True)
+st.caption(safety.DISCLAIMER)

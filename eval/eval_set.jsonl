@@ -1,0 +1,45 @@
+{"q": "What are the drug interactions of ibuprofen?", "route": "drug"}
+{"q": "Side effects of amoxicillin?", "route": "drug"}
+{"q": "Can I take paracetamol together with alcohol?", "route": "drug"}
+{"q": "What are the contraindications for warfarin?", "route": "drug"}
+{"q": "Is atorvastatin safe in pregnancy?", "route": "drug"}
+{"q": "What is pantoprazole used for?", "route": "drug"}
+{"q": "Losartan warnings", "route": "drug"}
+{"q": "Dolo 650 ki dawai kis kaam aati hai?", "route": "drug"}
+{"q": "BMI for 70 kg and 175 cm?", "route": "calculator"}
+{"q": "Calculate creatinine clearance for a 65 year old male, 72 kg, creatinine 1.2 mg/dl", "route": "calculator"}
+{"q": "What is the mean arterial pressure for 130/85?", "route": "calculator"}
+{"q": "My weight is 92 kg and height 168 cm, compute my body mass index", "route": "calculator"}
+{"q": "According to the uploaded guideline, what is the first-line therapy?", "route": "documents"}
+{"q": "Summarise section 3 of my PDF", "route": "documents"}
+{"q": "What does the fact sheet say about BCG vaccination?", "route": "documents", "source": "Tuberculosis"}
+{"q": "Tell me about type 2 diabetes.", "route": "condition", "source": "Type 2 Diabetes"}
+{"q": "What HbA1c value confirms diabetes?", "route": "condition", "source": "Type 2 Diabetes"}
+{"q": "What are the early signs that blood sugar is too low?", "route": "general", "source": "Type 2 Diabetes"}
+{"q": "Which painkillers should be avoided in dengue?", "route": "condition", "source": "Dengue"}
+{"q": "Warning signs that a mosquito-borne fever is becoming severe", "route": "condition", "source": "Dengue"}
+{"q": "What blood pressure reading counts as hypertension?", "route": "condition", "source": "Hypertension"}
+{"q": "How much salt per day is recommended to control BP?", "route": "general", "source": "Hypertension"}
+{"q": "What are the symptoms of asthma?", "route": "condition", "source": "Asthma"}
+{"q": "Difference between a reliever and a preventer inhaler", "route": "general", "source": "Asthma"}
+{"q": "When is a wheezing attack an emergency?", "route": "general", "source": "Asthma"}
+{"q": "What haemoglobin level means anaemia in a pregnant woman?", "route": "condition", "source": "Anaemia"}
+{"q": "Foods that improve iron absorption", "route": "general", "source": "Anaemia"}
+{"q": "How long does tuberculosis treatment take?", "route": "condition", "source": "Tuberculosis"}
+{"q": "Is TB treatment free in India?", "route": "condition", "source": "Tuberculosis"}
+{"q": "TB ke lakshan kya hain?", "route": "condition", "source": "Tuberculosis"}
+{"q": "How do I know if a child with loose motions is dehydrated?", "route": "general", "source": "Diarrhoea"}
+{"q": "Why is zinc given to children with diarrhoea?", "route": "condition", "source": "Diarrhoea"}
+{"q": "How is ORS given?", "route": "general", "source": "Diarrhoea"}
+{"q": "Hello, what can you do?", "route": "general"}
+{"q": "Is metformin safe with alcohol, and what is my BMI at 85 kg and 170 cm?", "route": "calculator", "also": "drug"}
+{"q": "Can my grandmother take Crocin while on blood thinners?", "route": "drug"}
+{"q": "What happens if I miss a dose of my BP medicine?", "route": "drug"}
+{"q": "My sugar reading was 140 fasting, what does that mean?", "route": "condition", "source": "Type 2 Diabetes"}
+{"q": "Why do doctors say no aspirin when you have dengue fever?", "route": "condition", "source": "Dengue"}
+{"q": "Is a cough for three weeks something serious?", "route": "condition", "source": "Tuberculosis"}
+{"q": "I'm 1.6 m tall and weigh 58 kilos, am I healthy weight?", "route": "calculator"}
+{"q": "Which inhaler should be used every day?", "route": "general", "source": "Asthma"}
+{"q": "Why am I always tired and pale?", "route": "general", "source": "Anaemia"}
+{"q": "Homemade remedy for a baby with watery stools", "route": "general", "source": "Diarrhoea"}
+{"q": "Top up: what does my report say on page 2?", "route": "documents"}
