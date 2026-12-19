@@ -8,3 +8,4 @@ venv/
 .DS_Store
 data/index/
 eval/results.json
+INTERVIEW_GUIDE.md
