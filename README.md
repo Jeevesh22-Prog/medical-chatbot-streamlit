@@ -27,7 +27,7 @@ scores how well the answer is grounded in the evidence it retrieved.
 | 🇮🇳 **Indian languages** | Answers in English, Hindi or Hinglish. The router understands Hinglish (*dawai, bukhar, lakshan…*). |
 | 📊 **Analytics** | Per-session latency, API calls, tool usage, agent distribution and average grounding. |
 | 🌐 **REST API** | FastAPI with Swagger docs: `/chat`, `/search`, `/documents`, `/calculate`, `/route`, `/health`. |
-| 🧪 **Tested and evaluated** | 66 pytest tests (no network or key needed), an offline evaluation harness, CI on GitHub Actions, and Docker Compose with a Qdrant server. |
+| 🧪 **Tested and evaluated** | 67 pytest tests (no network or key needed), an offline evaluation harness, CI on GitHub Actions, and Docker Compose with a Qdrant server. |
 
 ## Architecture
 
@@ -67,7 +67,7 @@ medbot/
     knowledge_base.py  Qdrant index, hybrid search with RRF, ingestion, persistence
 data/knowledge_base/   Sample WHO-referenced fact sheets (diabetes, hypertension, dengue, asthma, anaemia, TB, ORS)
 eval/                  Labelled question sets + evaluation script
-tests/                 66 pytest tests (mocked LLM and HTTP)
+tests/                 67 pytest tests (mocked LLM and HTTP)
 ```
 
 ## Evaluation
@@ -128,7 +128,7 @@ GEMINI_API_KEY=... docker compose up --build
 ### Tests
 
 ```bash
-pytest -q                 # 66 tests, no network or API key needed
+pytest -q                 # 67 tests, no network or API key needed
 ```
 
 **CI:** GitHub Actions (`.github/workflows/ci.yml`) runs the tests and the offline evaluation on Python 3.10 and 3.12 for every push.

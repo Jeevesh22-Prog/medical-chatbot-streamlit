@@ -194,3 +194,24 @@ def test_gemini3_models_omit_temperature():
     MedicalAgent("k", "gemini-3.5-flash-lite", [], 0, client=client).run([], "hi")
     MedicalAgent("k", "gpt-4o-mini", [], 0, client=client).run([], "hi")
     assert "temperature" not in client.calls[0] and client.calls[1]["temperature"] == 0.2
+
+
+def test_gemini_thought_signature_is_sent_back():
+    from openai.types.chat import ChatCompletionMessage
+
+    msg = ChatCompletionMessage.model_validate({
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "clinical_calculator",
+                         "arguments": json.dumps({"calculator": "bmi", "parameters": {"weight_kg": 70, "height_cm": 175}})},
+            "extra_content": {"google": {"thought_signature": "SIG-123"}},
+        }],
+    })
+    client = FakeClient([NS(choices=[NS(message=msg)]), reply("BMI is 22.9.")])
+    make_agent(client).run([], "BMI for 70 kg 175 cm?")
+    sent = client.calls[1]["messages"][-2]
+    assert sent["role"] == "assistant"
+    assert sent["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "SIG-123"
+    assert "content" not in sent or sent["content"] is None

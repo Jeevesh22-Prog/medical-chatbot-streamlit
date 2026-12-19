@@ -177,20 +177,7 @@ class MedicalAgent:
                 final_text = msg.content or ""
                 break
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": msg.content,
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {"name": tc.function.name, "arguments": tc.function.arguments},
-                        }
-                        for tc in msg.tool_calls
-                    ],
-                }
-            )
+            messages.append(self._assistant_turn(msg))
             for tc in msg.tool_calls:
                 t0 = time.perf_counter()
                 output = tools.run_tool(tc.function.name, tc.function.arguments, active, kb=self.kb)
@@ -220,6 +207,29 @@ class MedicalAgent:
         return result
 
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _assistant_turn(msg) -> Dict[str, Any]:
+        """Echo the model's tool-call message back exactly as received.
+
+        Gemini 3 attaches a hidden thought signature to each tool call (an extra field the OpenAI
+        SDK keeps on the object). It must be returned unchanged, or the next request fails with
+        HTTP 400, so we dump every field instead of rebuilding the message by hand.
+        """
+        if hasattr(msg, "model_dump"):
+            turn = msg.model_dump(exclude_none=True)
+            for key in ("audio", "refusal", "annotations", "function_call"):
+                turn.pop(key, None)
+            turn["role"] = "assistant"
+            return turn
+        return {
+            "role": "assistant",
+            "content": msg.content,
+            "tool_calls": [
+                {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                for tc in msg.tool_calls
+            ],
+        }
+
     @staticmethod
     def uses_default_sampling(model: str) -> bool:
         """Gemini 3+ models reject custom sampling parameters such as temperature."""
